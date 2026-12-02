@@ -1,4 +1,4 @@
-# HeapScope trace format (`.hstrace`), version 1.0
+# HeapScope trace format (`.hstrace`), version 1.1
 
 A trace is a stream of CRC-checked chunks. The reference implementation is the
 [`heapscope-trace`](../crates/heapscope-trace) crate (GPL-3.0). Anyone may write a reader or writer
@@ -13,13 +13,15 @@ byte length followed by UTF-8 bytes.
 ```
 magic        8 bytes   "HSTRACE\0"
 major        u16       1
-minor        u16       0
+minor        u16       1
 chunk...               header chunk, then stacks/events chunks in any order, then a footer chunk
 ```
 
 A reader must refuse a file whose `major` differs from the one it supports. A higher `minor` with
 the same `major` must be readable: minor versions only append fields at the end of the header
-chunk, which readers ignore. New event tags or new chunk types require a new `major`.
+chunk, which readers ignore. A new chunk type requires a new `major`. A new event tag may be added in
+a minor version only for events a writer produces only when the program needs them; a reader that
+predates the tag stops at it as at any unknown tag. History: 1.1 added tag 11.
 
 ## Chunk frame (14 bytes + payload)
 
@@ -34,6 +36,11 @@ chunk, which readers ignore. New event tags or new chunk types require a new `ma
 Both lengths are limited to 64 MiB. The LZ4 codec is the raw block format without a size prefix;
 the raw length is the expected output size. A writer only uses LZ4 when it makes the chunk smaller.
 The writer flushes an events chunk after about 256 KiB of raw events.
+
+The CRC detects damage, not tampering: anyone can write a file with valid checksums. A reader treats a
+trace as untrusted input and caps the whole file, not just each chunk (the reference reader: 2^26
+stacks, 2^27 frames in total, 2^31 events, 1 TiB of decoded data) and reports a file past a cap as
+corrupt. Analysis saturates byte totals at the `u64` maximum and warns instead of wrapping.
 
 ## Header chunk (first chunk, always raw)
 
@@ -73,6 +80,12 @@ zigzag deltas from the previous address-carrying field. Events need not be in ti
 | 8 | ChurnSummary | (no thread) `stack` · `allocs` · `bytes` · `total_lifetime_ns` · `max_concurrent`, all varints |
 | 9 | HandleOpen | `handle` varint · `kind` u8 (0 file, 1 key, 2 event, 3 mutant, 4 semaphore, 5 section, 6 pipe, other values kept as is) · `stack` |
 | 10 | HandleClose | `handle` varint · `stack` |
+| 11 | PoolFree | `addr` · `stack` (1.1) |
+
+A **PoolFree** frees an Alloc of kind 1 (pool); a plain Free frees an Alloc of kind 0 or 2. Pool
+objects live in their own address space: slot 0 of a pool can sit at the very address of the heap
+block that holds the pool, so the two must not be matched by address alone. A trace without pool
+allocations never contains a PoolFree.
 
 `requested` is the size the program asked for; `size` is what the allocator reserved. They differ
 under the Debug CRT, which adds guard bytes. HandleOpen/HandleClose are reserved for optional
@@ -93,9 +106,12 @@ These are conventions of the capture DLL (S1.4), not requirements of the format:
   includes the CRT's own 52-byte header and guards.
 - **Frees carry no stack** (`stack = 0`): capturing a stack on every free would cost more than the
   information is worth. Analysis attributes a free to the stack of the allocation it matches.
-- **Reallocs** are one Realloc event stamped *before* the real call, so no allocation another
-  thread makes at the old address can sort ahead of it. A sampled capture turns a realloc whose old
-  or new address was not sampled into a plain Free or Alloc.
+- **Reallocs** are written as two events, a Free of the old address stamped *before* the real call
+  and an Alloc of the new address stamped *after* it. The old block is released inside the call, so
+  no allocation another thread makes at that address can sort ahead of the Free; the new block does
+  not exist before the call returns, so no free another thread made of that address can sort behind
+  the Alloc. (One Realloc event with one timestamp cannot be right for both: the capture used to
+  write that, and readers still accept it.) A sampled capture decides each half on its own.
 - **Ordering.** Each thread writes into its own buffer, so events from different threads are only
   roughly in time order. Sort by `ts` (stable) before replaying; an event and its matching free can
   share a timestamp only if the clock did not advance between them (the clock ticks every 100 ns).
@@ -105,9 +121,9 @@ These are conventions of the capture DLL (S1.4), not requirements of the format:
   times per stack (sum them). `max_concurrent` counts allocations of the stack that were *held for
   the lifetime test* at the same time, so it can slightly exceed the true number: some of the held
   allocations are later written out normally.
-- **Sampling** keeps an allocation when a hash of its address falls in 1/N, applied to the Free as
-  well, so a kept allocation always has its free. Multiply counts and bytes of a sampled trace by
-  N for an estimate.
+- **Sampling** keeps each allocation with probability 1/N, drawn independently per allocation, and
+  keeps the free of every kept allocation (matched through a table of kept addresses, whichever
+  thread frees it). Multiply counts and bytes of a sampled trace by N for an estimate.
 - **Attached captures** (`attached = true` in the header) miss every allocation made before the
   attach, so a Free whose address was never allocated in the trace is normal there; count and ignore it.
 

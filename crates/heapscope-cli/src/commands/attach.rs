@@ -5,7 +5,7 @@
 //! target keeps running. Only allocations made after the attach are seen, so the result is net
 //! growth since attach, not exit-time leaks. Each line typed on stdin becomes a marker.
 
-use std::io::{BufRead, Write};
+use std::io::BufRead;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering::*};
@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use heapscope_control::state;
+use windows_sys::core::BOOL;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
 use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
 use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
@@ -20,12 +21,13 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Module32FirstW, Module32NextW, MODULEENTRY32W, TH32CS_SNAPMODULE,
     TH32CS_SNAPMODULE32,
 };
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Threading::{
-    IsWow64Process2, OpenProcess, WaitForSingleObject, PROCESS_CREATE_THREAD,
+    IsWow64Process, OpenProcess, WaitForSingleObject, PROCESS_CREATE_THREAD,
     PROCESS_QUERY_INFORMATION, PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE,
 };
 
-use super::absolute_output;
+use super::{absolute_output, OUTPUT_CLOSED};
 use crate::launch::{self, CaptureOptions, Control, DLL_NAME};
 
 pub struct AttachArgs {
@@ -71,12 +73,25 @@ impl Process {
         unsafe { WaitForSingleObject(self.0, 0) == WAIT_OBJECT_0 }
     }
 
+    /// `IsWow64Process2` is looked up at run time (it needs Windows 10 1709 or Server 2016
+    /// 1709+); older systems fall back to `IsWow64Process`, which is enough on x64 Windows.
     fn is_32_bit(&self) -> bool {
-        let (mut process_machine, mut native_machine) = (0u16, 0u16);
-        // SAFETY: valid handle and out pointers. A non-zero machine means WOW64 (a 32-bit process).
+        type IsWow64Process2Fn = unsafe extern "system" fn(HANDLE, *mut u16, *mut u16) -> BOOL;
+        // SAFETY: valid handle and out pointers. A non-zero machine means WOW64 (a 32-bit process);
+        // the transmute restores the documented signature of the looked-up export.
         unsafe {
-            IsWow64Process2(self.0, &mut process_machine, &mut native_machine) != 0
-                && process_machine != 0
+            let module = GetModuleHandleW(windows_sys::w!("kernel32.dll"));
+            if let Some(f) = GetProcAddress(module, c"IsWow64Process2".as_ptr().cast()) {
+                let f = std::mem::transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    IsWow64Process2Fn,
+                >(f);
+                let (mut process_machine, mut native_machine) = (0u16, 0u16);
+                return f(self.0, &mut process_machine, &mut native_machine) != 0
+                    && process_machine != 0;
+            }
+            let mut wow64: BOOL = 0;
+            IsWow64Process(self.0, &mut wow64) != 0 && wow64 != 0
         }
     }
 }
@@ -138,25 +153,28 @@ pub fn attach(args: AttachArgs) -> Result<ExitCode, String> {
         stack_depth: args.stack_depth,
         attached: true,
     };
+    // Before anything is injected: from here on Ctrl-C asks for an orderly stop instead of killing
+    // this process. (If it dies anyway, the DLL notices and goes dormant by itself.)
+    // SAFETY: the handler only stores to an atomic.
+    unsafe { SetConsoleCtrlHandler(Some(on_ctrl_c), 1) };
     let ctl = Arc::new(Control::create(args.pid, &opts)?);
-    launch::inject(process.0, &dll).map_err(|e| ctl.explain(e))?;
-    launch::require_capturing(&ctl)?;
-    println!(
+    let injected = launch::inject(process.0, &dll).map_err(|e| ctl.explain(e))?;
+    launch::require_capturing(&ctl, injected)?;
+    say!(
         "attached to process {}: capturing to {}",
         args.pid,
         opts.output.display()
     );
-    println!("press Enter to add a marker; Ctrl-C to stop");
-    flush_stdout();
+    say!("press Enter to add a marker; Ctrl-C to stop");
 
-    // SAFETY: the handler only stores to an atomic.
-    unsafe { SetConsoleCtrlHandler(Some(on_ctrl_c), 1) };
     spawn_marker_reader(Arc::clone(&ctl), args.stop_on_eof);
 
     let deadline = args.duration.map(|d| Instant::now() + d);
+    // A closed stdout means the reader of this output is gone (a pipeline ended); stop as for Ctrl-C.
     while !INTERRUPTED.load(SeqCst)
+        && !OUTPUT_CLOSED.load(Relaxed)
         && !process.has_exited()
-        && deadline.map_or(true, |d| Instant::now() < d)
+        && deadline.is_none_or(|d| Instant::now() < d)
     {
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -172,12 +190,14 @@ pub fn attach(args: AttachArgs) -> Result<ExitCode, String> {
         std::thread::sleep(Duration::from_millis(10));
     }
     match ctl.state.load(Acquire) {
-        state::DORMANT => println!(
+        // The exit handler in the DLL also reports dormant when the target ends, so ask the
+        // process, not the DLL, whether it is still there.
+        state::FAILED => return Err(ctl.failure_reason()),
+        _ if process.has_exited() => say!("process {} exited while capturing", args.pid),
+        state::DORMANT => say!(
             "detached from process {}; the program keeps running",
             args.pid
         ),
-        state::FAILED => return Err(ctl.failure_reason()),
-        _ if process.has_exited() => println!("process {} exited while capturing", args.pid),
         _ => {
             return Err(
                 "the capture DLL did not finish flushing in time; the trace may be incomplete"
@@ -185,13 +205,8 @@ pub fn attach(args: AttachArgs) -> Result<ExitCode, String> {
             )
         }
     }
-    println!("heapscope: {}", launch::summary(&ctl, &opts.output));
-    flush_stdout();
+    say!("heapscope: {}", launch::summary(&ctl, &opts.output));
     Ok(ExitCode::SUCCESS)
-}
-
-fn flush_stdout() {
-    let _ = std::io::stdout().flush();
 }
 
 /// Every line on stdin becomes a marker in the trace; the line is echoed once the DLL has it.
@@ -214,8 +229,11 @@ fn spawn_marker_reader(ctl: Arc<Control>, stop_on_eof: bool) {
                 while ctl.marker_ack.load(Acquire) != seq && Instant::now() < until {
                     std::thread::sleep(Duration::from_millis(2));
                 }
-                println!("marker recorded: {label}");
-                flush_stdout();
+                if ctl.marker_ack.load(Acquire) == seq {
+                    say!("marker recorded: {label}");
+                } else {
+                    say!("marker NOT confirmed by the capture within 2 seconds: {label}");
+                }
             }
             if stop_on_eof {
                 INTERRUPTED.store(true, SeqCst);

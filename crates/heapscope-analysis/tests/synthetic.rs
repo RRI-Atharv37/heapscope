@@ -165,6 +165,54 @@ fn untrimmed_analysis_keeps_every_frame() {
     assert_eq!(a.tree.node(leaf).frame.name, "malloc_base");
 }
 
+fn pool(ts_ns: u64, addr: u64, size: u64, stack: StackId) -> Event {
+    Event::Alloc {
+        ts_ns,
+        thread: 1,
+        kind: AllocKind::Pool,
+        addr,
+        size,
+        requested: size,
+        stack,
+    }
+}
+
+fn pool_free(ts_ns: u64, addr: u64) -> Event {
+    Event::PoolFree {
+        ts_ns,
+        thread: 1,
+        addr,
+        stack: 0,
+    }
+}
+
+/// A pool object may sit at the address of the heap chunk that contains it (slot 0 of a fixed
+/// pool). The two are different objects: the chunk's free must not remove the leaked slot, and
+/// the slot's allocation must not replace the chunk.
+#[test]
+fn pool_object_at_its_chunk_address_is_a_separate_live_object() {
+    let t = build(
+        &header(),
+        &[
+            alloc(10, 1, 0x10000, 65_536, 1),
+            pool(20, 0x10000, 64, 2),
+            pool(30, 0x10040, 100, 2),
+            pool_free(40, 0x10040),
+            free(50, 0x10000),
+        ],
+    );
+    let a = run(&t, &Options::default());
+    assert_eq!(a.totals.missed_frees, 0);
+    assert_eq!(a.totals.unmatched_frees, 0);
+    assert_eq!(
+        (a.peak.ts_ns, a.peak.live_bytes, a.peak.live_allocs),
+        (30, 65_536 + 64 + 100, 3)
+    );
+    let r = heapscope_analysis::leaks::detect(&a, &heapscope_analysis::Suppressions::none());
+    assert_eq!(r.entries.len(), 1, "{:?}", r.entries);
+    assert_eq!((r.entries[0].allocs, r.entries[0].bytes), (1, 64));
+}
+
 #[test]
 fn peak_is_found_with_its_live_set() {
     let t = build(
@@ -497,4 +545,31 @@ fn a_trace_cut_off_mid_chunk_still_yields_the_events_before_it() {
     let a = run(&t, &Options::default());
     assert!(a.totals.allocs >= 1);
     assert!(!a.warnings.is_empty());
+}
+
+#[test]
+fn sizes_that_sum_past_u64_max_saturate_and_are_flagged() {
+    let t = build(
+        &header(),
+        &[
+            alloc(100, 1, 0x1000, u64::MAX - 5, 1),
+            alloc(200, 1, 0x2000, u64::MAX - 5, 1),
+            alloc(300, 1, 0x3000, 64, 2),
+            free(400, 0x1000),
+            free(500, 0x2000),
+        ],
+    );
+    let a = run(&t, &Options::default());
+    assert_eq!(a.totals.alloc_bytes, u64::MAX);
+    assert_eq!(a.peak.live_bytes, u64::MAX);
+    assert!(
+        a.warnings.iter().any(|w| w.contains("exceed 2^64")),
+        "{:?}",
+        a.warnings
+    );
+    let plain = run(
+        &build(&header(), &[alloc(1, 1, 0x1000, 64, 1)]),
+        &Options::default(),
+    );
+    assert!(!plain.warnings.iter().any(|w| w.contains("exceed 2^64")));
 }

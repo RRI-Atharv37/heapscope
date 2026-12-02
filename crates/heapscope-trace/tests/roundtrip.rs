@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
 use heapscope_trace::{
-    AllocKind, CaptureMode, ChurnSummary, Dropped, Error, Event, HandleKind, Header, StackId,
-    TraceReader, TraceWriter, FORMAT_MAJOR, NO_STACK,
+    AllocKind, CaptureMode, ChurnSummary, Dropped, Error, Event, HandleKind, Header, Limits,
+    StackId, TraceReader, TraceWriter, FORMAT_MAJOR, NO_STACK,
 };
 
 fn header() -> Header {
@@ -203,7 +203,7 @@ fn every_event_kind_roundtrips() {
     let (r, read) = read_all(&written.bytes);
     assert_eq!(read, written.events);
     assert_eq!(r.header(), &header());
-    assert_eq!(r.version(), (FORMAT_MAJOR, 0));
+    assert_eq!(r.version(), (FORMAT_MAJOR, heapscope_trace::FORMAT_MINOR));
     assert_eq!(r.stacks().len(), 2);
     assert_eq!(r.stacks().get(1).unwrap(), written.stacks[0].as_slice());
     assert_eq!(r.stacks().get(2).unwrap(), written.stacks[1].as_slice());
@@ -386,6 +386,29 @@ fn footer_count_mismatch_is_detected() {
     let mut r = TraceReader::new(franken.as_slice()).unwrap();
     let outcome: Result<Vec<_>, _> = r.by_ref().collect();
     assert!(matches!(outcome, Err(Error::Corrupt(_))), "{outcome:?}");
+}
+
+/// Format 1.1: a free of a pool object is its own event, so it never matches a heap block.
+#[test]
+fn pool_free_roundtrips_next_to_a_heap_free_at_the_same_address() {
+    let (stacks, _) = one_of_each();
+    let events = vec![
+        Event::PoolFree {
+            ts_ns: 30,
+            thread: 2,
+            addr: 0x1f00_0000_0800,
+            stack: NO_STACK,
+        },
+        Event::Free {
+            ts_ns: 31,
+            thread: 2,
+            addr: 0x1f00_0000_0800,
+            stack: NO_STACK,
+        },
+    ];
+    let written = write_trace(&header(), &stacks, &events, Dropped::default());
+    let (_, read) = read_all(&written.bytes);
+    assert_eq!(read, events);
 }
 
 #[test]
@@ -720,4 +743,43 @@ fn churn_summary_merge_adds_totals_and_keeps_peak() {
             max_concurrent: 3
         }
     );
+}
+
+fn small_trace() -> Vec<u8> {
+    let stacks = vec![vec![1, 2, 3], vec![4, 5], vec![6]];
+    let events: Vec<Event> = (0..4)
+        .map(|i| Event::Alloc {
+            ts_ns: i,
+            thread: 1,
+            kind: AllocKind::Heap,
+            addr: 0x1000 + i * 16,
+            size: 16,
+            requested: 16,
+            stack: 1,
+        })
+        .collect();
+    write_trace(&header(), &stacks, &events, Dropped::default()).bytes
+}
+
+fn read_with(bytes: &[u8], limits: Limits) -> Result<Vec<Event>, Error> {
+    TraceReader::with_limits(bytes, limits)?.collect()
+}
+
+#[test]
+fn cumulative_limits_reject_oversized_files_as_corrupt() {
+    let bytes = small_trace();
+    assert_eq!(read_with(&bytes, Limits::default()).unwrap().len(), 4);
+
+    let tight = |f: fn(&mut Limits)| {
+        let mut l = Limits::default();
+        f(&mut l);
+        read_with(&bytes, l)
+    };
+    assert!(matches!(tight(|l| l.stacks = 2), Err(Error::Corrupt(_))));
+    assert!(matches!(tight(|l| l.frames = 5), Err(Error::Corrupt(_))));
+    assert!(matches!(tight(|l| l.events = 3), Err(Error::Corrupt(_))));
+    assert!(matches!(
+        tight(|l| l.decoded_bytes = 10),
+        Err(Error::Corrupt(_))
+    ));
 }

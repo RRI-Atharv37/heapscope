@@ -8,7 +8,7 @@
 use std::sync::atomic::{AtomicU32, AtomicU64};
 
 pub const MAGIC: u32 = 0x4248_5348; // "HSHB" little endian; just needs to be recognisable
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 /// UTF-16 code units available for the output path, including the terminating NUL.
 pub const PATH_UNITS: usize = 520;
 /// Bytes available for a marker label, including the terminating NUL.
@@ -39,6 +39,47 @@ pub mod error {
     pub const START_THREAD: u32 = 6;
     /// Writing the trace failed after start (disk full, file closed); the trace is truncated.
     pub const WRITE_FAILED: u32 = 7;
+    /// The control block's magic matched but its version did not: the DLL and the CLI are from
+    /// different builds. The code carries the DLL's own control version above bit 8 (see
+    /// [`version_mismatch`]), so the CLI can name both.
+    pub const VERSION_MISMATCH: u32 = 8;
+    /// Another capture already has the output file open for writing.
+    pub const OUTPUT_IN_USE: u32 = 9;
+}
+
+/// The `error_code` a DLL of control version `dll_version` reports for a block of another version.
+pub const fn version_mismatch(dll_version: u32) -> u32 {
+    error::VERSION_MISMATCH | (dll_version << 8)
+}
+
+/// Split an `error_code` into its kind (one of [`error`]) and the DLL version it carries (only
+/// meaningful for [`error::VERSION_MISMATCH`]).
+pub const fn split_error(code: u32) -> (u32, u32) {
+    (code & 0xff, code >> 8)
+}
+
+/// Bytes at the start of every version of the control block that never move: [`ControlHeader`].
+pub const HEADER_BYTES: usize = std::mem::size_of::<ControlHeader>();
+
+/// The first four fields of [`ControlBlock`], in every version of it. A DLL that finds a block it
+/// cannot use (another version, possibly of another size) can still read the magic and version and
+/// report the mismatch through `state` and `error_code`.
+#[repr(C)]
+pub struct ControlHeader {
+    pub magic: AtomicU32,
+    pub version: AtomicU32,
+    pub state: AtomicU32,
+    pub error_code: AtomicU32,
+}
+
+impl ControlHeader {
+    /// Say that the DLL (control version `dll_version`) cannot work with this block.
+    pub fn report_version_mismatch(&self, dll_version: u32) {
+        use std::sync::atomic::Ordering::{Relaxed, Release};
+        self.error_code
+            .store(version_mismatch(dll_version), Relaxed);
+        self.state.store(state::FAILED, Release);
+    }
 }
 
 #[repr(C)]
@@ -55,6 +96,10 @@ pub struct ControlBlock {
     pub attached: AtomicU32,
     /// Maximum frames per call stack (0 = default).
     pub stack_depth: AtomicU32,
+    /// Process id of the CLI that created the block. The DLL watches that process and stops
+    /// recording (goes dormant, writes the footer) when it ends, so a CLI that dies mid-capture
+    /// cannot leave the target recording for nobody. 0 = no controller (manual injection).
+    pub controller_pid: AtomicU32,
     /// Incremented by the CLI after it wrote `marker_label`; the DLL records a marker per change.
     pub marker_seq: AtomicU32,
     /// The DLL copies `marker_seq` here once the marker is in the trace, so the CLI can wait for it.
@@ -159,6 +204,23 @@ mod tests {
         assert_eq!(
             String::from_utf16(&b.out_path_units()).unwrap(),
             "C:\tmp\tracé.hstrace"
+        );
+    }
+
+    #[test]
+    fn the_header_is_the_start_of_the_block_and_the_mismatch_code_carries_the_dll_version() {
+        assert_eq!(HEADER_BYTES, 16);
+        let b = block();
+        // SAFETY: `ControlHeader` repeats the first four fields of `ControlBlock`, same layout.
+        let h = unsafe { &*(&*b as *const ControlBlock as *const ControlHeader) };
+        b.magic.store(MAGIC, Relaxed);
+        b.version.store(9, Relaxed);
+        assert_eq!(h.version.load(Relaxed), 9);
+        h.report_version_mismatch(VERSION);
+        assert_eq!(b.state.load(Relaxed), state::FAILED);
+        assert_eq!(
+            split_error(b.error_code.load(Relaxed)),
+            (error::VERSION_MISMATCH, VERSION)
         );
     }
 

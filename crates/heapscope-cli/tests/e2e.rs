@@ -226,6 +226,39 @@ fn churn_sample_matches_its_ground_truth_and_reports_the_churn_site() {
 #[test]
 fn custom_pool_sample_matches_its_ground_truth() {
     run_ground_truth("custom-pool", true);
+    let Some(dir) = samples_dir() else { return };
+    let (summary, _) = summarise(&dir, "custom-pool");
+    // The pool objects live inside the 64 KiB chunk, slot 0 at the chunk's own address: neither
+    // may replace the other in the live set, so the chunk is still there to be freed at the end.
+    let chunk: Vec<&Json> = summary
+        .get("sites")
+        .and_then(Json::as_array)
+        .unwrap()
+        .iter()
+        .filter(|s| num(s, "alloc_bytes") == 65_536)
+        .collect();
+    assert_eq!(chunk.len(), 1, "the pool's backing block");
+    assert_eq!((num(chunk[0], "allocs"), num(chunk[0], "frees")), (1, 1));
+    let peak = num(summary.get("peak").unwrap(), "live_bytes");
+    assert!(
+        peak >= 65_536 + 50 * 64,
+        "chunk and pool objects together: {peak}"
+    );
+}
+
+#[test]
+fn private_heap_sample_has_no_leak_after_heap_destroy() {
+    run_ground_truth("private-heap", false);
+    let Some(dir) = samples_dir() else { return };
+    let (summary, _) = summarise(&dir, "private-heap");
+    let leaks = summary.get("leaks").unwrap();
+    let entries = leaks.get("entries").and_then(Json::as_array).unwrap();
+    assert!(
+        !entries
+            .iter()
+            .any(|e| e.get("function").and_then(Json::as_str) == Some("arena_site")),
+        "blocks of a destroyed heap are still reported live"
+    );
 }
 
 #[test]
@@ -315,4 +348,45 @@ fn diff_of_two_real_runs_ignores_addresses_and_finds_the_changed_sites() {
         !changed.iter().any(|(_, s)| s.starts_with("balanced_site")),
         "a site with nothing live was reported: {changed:?}"
     );
+}
+
+/// Pins the documented behaviour (docs/faq.md, docs/report-guide.md): the command line, secrets
+/// included, is embedded in the summary JSON and the trace.
+#[test]
+fn command_line_is_embedded_in_summary_and_trace() {
+    let Some(dir) = samples_dir() else { return };
+    let work = scratch("e2e-command-line");
+    let trace = work.join("t.hstrace");
+    let expected = work.join("expected-secret-hunter2.json");
+    let out = heapscope()
+        .arg("run")
+        .arg("-o")
+        .arg(&trace)
+        .arg("--")
+        .arg(sample(&dir, "leak"))
+        .arg("--expected")
+        .arg(&expected)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "run failed: {}", stdout_text(&out));
+    let summary = work.join("summary.json");
+    let out = heapscope()
+        .arg("analyze")
+        .arg(&trace)
+        .arg("-o")
+        .arg(&summary)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "analyze failed: {}",
+        stdout_text(&out)
+    );
+    let json = Json::parse(&std::fs::read_to_string(&summary).unwrap()).expect("summary parses");
+    let line = json
+        .get("capture")
+        .and_then(|c| c.get("command_line"))
+        .and_then(Json::as_str)
+        .expect("summary has a command_line");
+    assert!(line.contains("secret-hunter2"), "{line}");
 }

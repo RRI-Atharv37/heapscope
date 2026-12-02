@@ -6,9 +6,10 @@
 //! to the chunked writer.
 
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::BufWriter;
 use std::os::windows::ffi::OsStringExt;
+use std::os::windows::fs::OpenOptionsExt;
 use std::sync::atomic::Ordering::*;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -17,20 +18,42 @@ use heapscope_control::{error, state, ControlBlock};
 use heapscope_trace::{
     AllocKind, CaptureMode, ChurnSummary, Dropped, Event, Header, StackId, TraceWriter, NO_STACK,
 };
+use windows_sys::Win32::Foundation::{GetLastError, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0};
 use windows_sys::Win32::System::Environment::GetCommandLineW;
 use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, GetCurrentProcessId, SetEvent, Sleep, WaitForSingleObject,
+    CreateEventW, GetCurrentProcessId, OpenProcess, SetEvent, Sleep, WaitForSingleObject,
 };
 
 use crate::buffer::{self, ThreadBuf, R_ALLOC, R_CHURN, R_FREE, R_MARKER, R_REALLOC, R_STACK};
 use crate::control::Config;
 use crate::{clock, control, modules, sampling, STATE, STATE_OFF, STATE_STOPPING};
 
+const FILE_SHARE_READ: u32 = 1;
+const ERROR_SHARING_VIOLATION: i32 = 32;
+const SYNCHRONIZE: u32 = 0x0010_0000;
+/// The controlling CLI's process handle, opened on first use (so its exit stays observable even if
+/// its pid is reused).
+static CONTROLLER: core::sync::atomic::AtomicIsize = core::sync::atomic::AtomicIsize::new(0);
 const BATCH_LIMIT: usize = 32 * 1024;
 const IDLE_SLEEP_MS: u32 = 5;
 /// Auto-reset event the flush thread waits on when idle; producers set it when a ring is full.
 static WAKE: core::sync::atomic::AtomicIsize = core::sync::atomic::AtomicIsize::new(0);
+
+/// 0 = run, 1 = a process exit asks the flush thread to park, 2 = parked (outside every lock).
+static PARK: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Ask the flush thread to stop at a safe point and wait for it, so that the system killing it
+/// during process exit cannot leave the sink locked. Returns once it is parked or after a short wait.
+pub fn park() {
+    PARK.store(1, SeqCst);
+    wake();
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while PARK.load(SeqCst) != 2 && Instant::now() < deadline {
+        // SAFETY: plain Win32 call.
+        unsafe { Sleep(1) };
+    }
+}
 
 /// Wake the flush thread now.
 pub fn wake() {
@@ -102,7 +125,18 @@ pub fn open(cfg: &Config) -> Result<(), u32> {
         WAKE.store(h as isize, Relaxed);
     }
     let path = std::ffi::OsString::from_wide(&cfg.out);
-    let file = File::create(&path).map_err(|_| error::OPEN_OUTPUT)?;
+    // Readers may open the file while it grows, but a second writer may not: two captures into one
+    // file would interleave their chunks.
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(&path)
+        .map_err(|e| match e.raw_os_error() {
+            Some(ERROR_SHARING_VIOLATION) => error::OUTPUT_IN_USE,
+            _ => error::OPEN_OUTPUT,
+        })?;
     let writer = TraceWriter::new(BufWriter::with_capacity(1 << 20, file), &build_header(cfg))
         .map_err(|_| error::WRITE_HEADER)?;
     let mut sink = Sink {
@@ -188,15 +222,22 @@ impl Sink {
                 self.batch.push((rec[1], ev));
             }
             R_FREE if rec.len() >= 3 => {
-                self.batch.push((
-                    rec[1],
+                let ev = if extra == 1 {
+                    Event::PoolFree {
+                        ts_ns: rec[1],
+                        thread: tid,
+                        addr: rec[2],
+                        stack: NO_STACK,
+                    }
+                } else {
                     Event::Free {
                         ts_ns: rec[1],
                         thread: tid,
                         addr: rec[2],
                         stack: NO_STACK,
-                    },
-                ));
+                    }
+                };
+                self.batch.push((rec[1], ev));
             }
             R_REALLOC if rec.len() >= 8 => {
                 let ev = Event::Realloc {
@@ -302,9 +343,17 @@ impl Sink {
         loop {
             let mut got = 0;
             buffer::for_each(|tb| {
-                let retired = tb.retired.load(Acquire) != 0;
+                // The owner has ended: nothing more can arrive, so write what it still holds back.
+                let gone = buffer::owner_gone(tb);
+                if gone {
+                    // SAFETY: the owning thread is gone; the flush thread is now the only producer.
+                    unsafe {
+                        sampling::flush_pending(tb);
+                        sampling::emit_churn(tb);
+                    }
+                }
                 got += tb.drain(|rec| self.handle(rec));
-                if retired {
+                if gone {
                     buffer::reclaim_if_done(tb);
                 }
             });
@@ -331,6 +380,13 @@ impl Sink {
 /// Entry point of the flush thread (called after the guard is pinned).
 pub fn run() {
     loop {
+        if PARK.load(SeqCst) == 1 {
+            PARK.store(2, SeqCst);
+            loop {
+                // SAFETY: plain Win32 call; the process is about to end.
+                unsafe { Sleep(1000) };
+            }
+        }
         let (seen, stop) = {
             let mut guard = SINK.lock().unwrap_or_else(|e| e.into_inner());
             let Some(sink) = guard.as_mut() else { return };
@@ -341,7 +397,8 @@ pub fn run() {
             }
             (
                 seen,
-                control::get().is_some_and(|c| c.state.load(Acquire) == state::STOP_REQUESTED),
+                control::get().is_some_and(|c| c.state.load(Acquire) == state::STOP_REQUESTED)
+                    || controller_gone(),
             )
         };
         if stop {
@@ -360,6 +417,31 @@ pub fn run() {
                 }
             }
         }
+    }
+}
+
+/// Whether the CLI that started this capture has ended. Then nobody can stop or collect the capture,
+/// so the flush thread finishes it by itself.
+fn controller_gone() -> bool {
+    let Some(c) = control::get() else {
+        return false;
+    };
+    let pid = c.controller_pid.load(Relaxed);
+    if pid == 0 {
+        return false;
+    }
+    let mut h = CONTROLLER.load(Relaxed);
+    // SAFETY: plain Win32 calls on a handle this function opened and never closes.
+    unsafe {
+        if h == 0 {
+            h = OpenProcess(SYNCHRONIZE, 0, pid) as isize;
+            if h == 0 {
+                // No such process any more; any other failure says nothing about the CLI.
+                return GetLastError() == ERROR_INVALID_PARAMETER;
+            }
+            CONTROLLER.store(h, Relaxed);
+        }
+        WaitForSingleObject(h as *mut core::ffi::c_void, 0) == WAIT_OBJECT_0
     }
 }
 
@@ -416,6 +498,12 @@ pub unsafe fn finish_capture(exiting: bool) {
         }
     }
     STATE.store(STATE_OFF, SeqCst);
+    if !exiting {
+        buffer::decommit_all();
+        sampling::release_tables();
+        // SAFETY: no callback can run once this returns, and the flush thread is the caller.
+        modules::remove();
+    }
     control::set_state(state::DORMANT);
     // Keep the lock released and the DLL loaded: threads may still be inside hook code.
     drop(guard);

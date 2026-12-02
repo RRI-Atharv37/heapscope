@@ -10,6 +10,7 @@
 #![allow(unsafe_op_in_unsafe_fn, clippy::missing_safety_doc)]
 #![cfg(windows)]
 
+mod addrmap;
 mod buffer;
 mod clock;
 mod control;
@@ -52,9 +53,10 @@ pub unsafe extern "system" fn DllMain(_module: HMODULE, reason: u32, reserved: *
             1
         }
         DLL_PROCESS_DETACH => {
-            // A non-null `reserved` means the process is ending: other threads are already gone
-            // (including the flush thread), so write the final flush from here.
-            if !reserved.is_null() {
+            // A non-null `reserved` means the process is ending. Normally the final
+            // `NtTerminateProcess` hook writes the footer, after every DLL (this one detaches
+            // first) has freed what it holds. Without that hook this is the last chance.
+            if !reserved.is_null() && !hooks::exit::installed() {
                 hooks::pin_guard();
                 flusher::finish_capture(true);
             }
@@ -100,7 +102,10 @@ unsafe fn start() -> bool {
     let Some(cfg) = control::load() else {
         return fail(error::BAD_CONTROL_BLOCK);
     };
-    sampling::configure(cfg.sample_one_in, cfg.min_lifetime_ms);
+    if !sampling::configure(cfg.sample_one_in, cfg.min_lifetime_ms) {
+        sampling::release_tables();
+        return fail(error::OUT_OF_MEMORY);
+    }
     stack::set_depth(cfg.stack_depth);
     if let Err(code) = flusher::open(&cfg) {
         return fail(code);
