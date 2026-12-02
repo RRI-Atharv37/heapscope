@@ -1,5 +1,11 @@
 # Gating memory regressions in CI
 
+> **Not available yet.** `heapscope-ci` is a separate paid tool that will be offered after the
+> free beta. This page describes how it works so you can judge whether it fits your pipeline; you
+> cannot download it or buy a licence key today. If you want it, say so in
+> [Discussions](https://github.com/RRI-Atharv37/heapscope/discussions). Everything else in this
+> repository is free and does not need it.
+
 `heapscope-ci` (paid tier) runs your program under HeapScope in CI, compares the result with a
 baseline stored in your repository, and fails the build when memory got worse. It works offline:
 no HeapScope server is involved, and the licence is checked locally.
@@ -16,8 +22,9 @@ regressed build to try them on.
 * A 64-bit Windows program with debug info (a `.pdb` next to the exe), built so it exits on its own.
   The program is the **scenario**: a deterministic run (a startup, a load test, one request batch)
   that allocates about the same every time.
-* `heapscope.exe` with `heapscope_capture.dll` beside it, and `heapscope-ci.exe`, from the zip files
-  you were sent. The templates download both and check their SHA-256.
+* `heapscope.exe` with `heapscope_capture.dll` beside it, from the zip on the
+  [releases page](https://github.com/RRI-Atharv37/heapscope/releases), and `heapscope-ci.exe`, which
+  comes with your licence key. The templates download both and check their SHA-256.
 * A licence key in the CI secret `HEAPSCOPE_LICENSE` (see [Licence key](#licence-key)).
 
 ## 1. Make a baseline

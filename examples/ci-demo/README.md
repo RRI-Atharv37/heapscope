@@ -13,8 +13,9 @@ RelWithDebInfo).
 
 ## Try it locally
 
-You need `heapscope.exe` (with `heapscope_capture.dll`), `heapscope-ci.exe` and a licence key in
-`HEAPSCOPE_LICENSE`. In a Visual Studio developer prompt:
+`heapscope-ci` is a paid tool that is not available yet (see [docs/ci-gate.md](../../docs/ci-gate.md)),
+so for now this is a preview of the workflow. Once you have it, you need `heapscope.exe` (with
+`heapscope_capture.dll`), `heapscope-ci.exe` and a licence key in `HEAPSCOPE_LICENSE`. In a Visual Studio developer prompt:
 
 ```text
 cmake -S . -B build\clean -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo

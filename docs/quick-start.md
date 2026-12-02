@@ -5,10 +5,12 @@ went and what was never freed. It works on 64-bit programs, with no source chang
 
 ## 1. Install
 
-Unpack `heapscope-0.1.0-beta.zip` and put the folder on `PATH`; `heapscope.exe` and
-`heapscope_capture.dll` must stay together. Windows 11 Smart App Control may block the unsigned
-binaries; see [troubleshooting](troubleshooting.md) for what that looks like and what to do. If
-anything goes wrong later, start there.
+Download `heapscope-<version>.zip` from the
+[releases page](https://github.com/RRI-Atharv37/heapscope/releases), unpack it and put the folder
+on `PATH`; `heapscope.exe` and `heapscope_capture.dll` must stay together. The beta binaries are
+not code-signed yet, so SmartScreen, Windows 11 Smart App Control or antivirus may warn about or
+block them; see [troubleshooting](troubleshooting.md#blocked-by-windows-or-antivirus) for what that
+looks like and what to do. If anything goes wrong later, start there.
 
 To build from source instead, you need Rust, the Visual Studio Build Tools with the Windows SDK,
 and CMake for the samples:
@@ -79,8 +81,9 @@ heapscope analyze leak.hstrace -o summary.json
 
 writes a versioned JSON summary, described in [json-schema.md](json-schema.md).
 
-## 6. Fail a build on a regression (paid tier)
+## 6. Fail a build on a regression (paid tier, coming later)
 
-`heapscope-ci` compares a run with a baseline stored in your repository and fails CI when peak
-memory or leaks grew. Templates for GitHub Actions and Azure Pipelines, rules and exit codes are
-in [ci-gate.md](ci-gate.md).
+`heapscope-ci` will compare a run with a baseline stored in your repository and fail CI when peak
+memory or leaks grew. It is a separate paid tool and is not available yet. How it will work, the
+templates for GitHub Actions and Azure Pipelines, rules and exit codes are in
+[ci-gate.md](ci-gate.md).

@@ -324,7 +324,7 @@ pub fn run_sample(
         .arg("--expected")
         .arg(&expected);
     let out = cmd.output().unwrap_or_else(|e| {
-        panic!("cannot start heapscope ({e}); on a PC with Smart App Control a fresh unsigned build may be blocked, see .project/spikes/capture-spike/rebuild.ps1")
+        panic!("cannot start heapscope ({e}); on a PC with Smart App Control a fresh unsigned build may be blocked, rebuild and retry")
     });
     assert!(
         out.status.success(),

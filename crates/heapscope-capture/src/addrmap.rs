@@ -4,9 +4,10 @@
 //! hold). Memory comes straight from `VirtualAlloc`, never from the process heap.
 //!
 //! The table is cut into shards, each with its own spin lock and open-addressing probe sequence
-//! (linear probing, backward-shift deletion, so there are no tombstones to clog it). A lock that
-//! cannot be taken, or a shard that is full, makes the operation fail; the caller decides what is
-//! safe to do then, and `lost` counts how often it happened.
+//! (linear probing, backward-shift deletion, so there are no tombstones to clog it). A waiter
+//! spins, then yields for up to `LOCK_PATIENCE_MS`. A lock that still cannot be taken, or a shard
+//! that is full, makes the operation fail; the caller decides what is safe to do then, and `lost`
+//! counts how often it happened.
 
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
@@ -14,10 +15,15 @@ use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering:
 use windows_sys::Win32::System::Memory::{
     VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
 };
+use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+use windows_sys::Win32::System::Threading::SwitchToThread;
 
 const SHARDS: usize = 64;
-/// Spins before a lock is given up on (a thread holding it was preempted for a long time).
+/// Spins before a waiter starts yielding (the holder was probably preempted).
 const SPIN_LIMIT: u32 = 20_000;
+/// How long a waiter keeps yielding before it gives the lock up (the holder is suspended or gone).
+/// The same patience as a full ring buffer.
+const LOCK_PATIENCE_MS: u64 = 20;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -99,15 +105,44 @@ impl AddrMap {
         self.lost.load(Relaxed)
     }
 
+    fn try_lock(&self, shard: usize) -> bool {
+        self.locks[shard]
+            .compare_exchange_weak(0, 1, Acquire, Relaxed)
+            .is_ok()
+    }
+
     fn lock(&self, shard: usize) -> bool {
         for _ in 0..SPIN_LIMIT {
-            if self.locks[shard]
-                .compare_exchange_weak(0, 1, Acquire, Relaxed)
-                .is_ok()
-            {
+            if self.try_lock(shard) {
                 return true;
             }
             core::hint::spin_loop();
+        }
+        // Spinning alone gave up whenever the holder was preempted, which lost entries under
+        // ordinary contention. Yield the CPU for a bounded time instead; giving up stays the answer
+        // only for a holder that never comes back. `clock::now_ns` is not used because it is only
+        // right after `clock::init`, and this path is rare enough for raw QPC calls.
+        let (mut freq, mut start) = (0i64, 0i64);
+        // SAFETY: plain Win32 calls with valid local pointers.
+        unsafe {
+            QueryPerformanceFrequency(&mut freq);
+            QueryPerformanceCounter(&mut start);
+        }
+        let budget = (freq.max(1) as u64).saturating_mul(LOCK_PATIENCE_MS) / 1000;
+        loop {
+            if self.try_lock(shard) {
+                return true;
+            }
+            let mut now = 0i64;
+            // SAFETY: as above.
+            unsafe { QueryPerformanceCounter(&mut now) };
+            if (now.wrapping_sub(start) as u64) > budget {
+                break;
+            }
+            // SAFETY: plain Win32 call; returns at once when nothing else is ready to run here.
+            if unsafe { SwitchToThread() } == 0 {
+                core::hint::spin_loop();
+            }
         }
         self.lost.fetch_add(1, Relaxed);
         false

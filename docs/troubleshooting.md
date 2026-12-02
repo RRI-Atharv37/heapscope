@@ -1,23 +1,52 @@
 # Troubleshooting
 
+## Blocked by Windows or antivirus
+
+The beta binaries are not code-signed yet (see the
+[code signing policy](../CODE_SIGNING_POLICY.md)), so Windows has no publisher to trust. HeapScope
+also loads `heapscope_capture.dll` into the program it profiles and hooks heap functions in `ntdll`
+(with MinHook), which is the same technique some malware uses, so scanners look at it closely.
+None of the blocks below is a HeapScope bug, and none means the file is damaged.
+
+**Check the download first.** Each release lists the SHA-256 of the zip in its notes and ships it
+as `<zip>.sha256`. Compare it with what you downloaded:
+
+```
+Get-FileHash heapscope-<version>.zip -Algorithm SHA256
+```
+
+If the hash differs, do not run the file; download it again from the
+[releases page](https://github.com/RRI-Atharv37/heapscope/releases).
+
+**SmartScreen: "Windows protected your PC".** Shown the first time you start a downloaded,
+unsigned program. Choose *More info*, then *Run anyway*. To avoid it for the whole folder, unblock
+the zip before unpacking it (right-click > Properties > *Unblock*, or `Unblock-File` in PowerShell).
+
+**Smart App Control: "An Application Control policy has blocked this file"** (or the file just does
+not run). On Windows 11 PCs where Smart App Control is on, it blocks unsigned executables and DLLs
+and offers no "run anyway". It decides per file and can seem random: a build that ran a minute ago
+may be refused after a rebuild, and the first load of `heapscope_capture.dll` can take a second or
+two while Windows checks it. When the DLL is the file that is blocked, `heapscope run` fails with
+`LoadLibrary failed in the target`. Options:
+
+- Use a machine, VM or CI runner that does not have it enabled (hosted CI runners do not).
+- Rebuild from source and try again; a new build gets a new verdict.
+- Turn Smart App Control off (Windows Security > App & browser control). It cannot be turned back
+  on without resetting Windows, so decide deliberately.
+
+Signed releases will remove this; until then, expect it on new Windows 11 PCs.
+
+**Defender or another scanner quarantines `heapscope.exe` or `heapscope_capture.dll`.** The usual
+signs are a file that disappears after unpacking, `heapscope_capture.dll` not found, or
+`LoadLibrary failed in the target`. Restore the file from the scanner's quarantine and add an
+exclusion for the folder that holds HeapScope. On a company PC, endpoint protection may block DLL
+injection outright; that needs your administrator. If Defender flags a release, please open an
+issue so it can be reported to Microsoft as a false positive.
+
 ## The program or DLL will not start
 
-**"Application Control policy has blocked this file"** (or the file just does not run). Windows 11
-Smart App Control blocks unsigned executables and DLLs, and it can do so at random: a build that ran
-a minute ago may be refused after a rebuild, and the first load of `heapscope_capture.dll` can take
-a second or two while Windows checks it. This is the policy, not a HeapScope bug. Options:
-
-- Rebuild or re-download the file and try again.
-- Turn Smart App Control off (Windows Security, App & browser control). It cannot be turned back on
-  without resetting Windows, so decide deliberately.
-- Use a machine that does not have it enabled.
-
-Releases will be signed; until then, expect this on new Windows 11 PCs.
-
-**Antivirus or endpoint protection.** HeapScope injects a DLL into the program and hooks `ntdll`
-functions, which is also what malware does. If a scanner quarantines `heapscope.exe` or
-`heapscope_capture.dll`, or `run` fails with `LoadLibrary failed in the target`, add an exclusion for
-the folder that holds them.
+If Windows or a scanner refused the file, see
+[Blocked by Windows or antivirus](#blocked-by-windows-or-antivirus) above.
 
 **`heapscope_capture.dll` not found.** It must sit next to `heapscope.exe`, or be named by its full
 path in the `HEAPSCOPE_DLL` environment variable (a relative path is refused).

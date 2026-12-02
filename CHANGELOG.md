@@ -2,7 +2,9 @@
 
 ## 0.1.0-beta
 
-First beta, for the founding users.
+First public beta. The binaries are not code-signed yet; see
+[troubleshooting](docs/troubleshooting.md#blocked-by-windows-or-antivirus) if Windows or antivirus
+blocks them.
 
 ### Capture
 - `heapscope run -- app.exe` records every heap allocation of a 64-bit Windows program into an
@@ -21,6 +23,10 @@ First beta, for the founding users.
   false leaks.
 - A `realloc` is written as a Free of the old address and an Alloc of the new one, each stamped on
   the right side of the call, so it can no longer sort behind or ahead of another thread's free.
+- With `--sample` or `--min-lifetime`, a thread that finds the shared address table busy now yields
+  for up to 20 ms instead of giving up after a short spin, so busy multi-threaded programs no longer
+  lose entries (a kept allocation's free going unrecorded) just because another thread was
+  preempted.
 - The optional header `heapscope.h` works after `heapscope attach` (it looks for the DLL again
   until it finds it), no longer includes `<windows.h>` or defines `WIN32_LEAN_AND_MEAN`, evaluates
   every argument at most once, and is tested as C89, C11 and C++.
@@ -69,7 +75,9 @@ First beta, for the founding users.
   The page carries a content security policy that forbids all network access and any script but
   its own.
 
-### CI gate (paid tier)
+### CI gate (paid tier, not available yet)
+- `heapscope-ci` is a separate paid tool that will be offered after the free beta. The notes below
+  describe what is built; the templates and the demo cannot be run without it.
 - `heapscope-ci` fails a build on a memory regression against a baseline in your repository,
   licensed offline. Templates for GitHub Actions and Azure Pipelines and a demo project are in
   `ci-templates/` and `examples/ci-demo/`; see `docs/ci-gate.md`. The GitHub template ran on the
