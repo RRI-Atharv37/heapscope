@@ -23,6 +23,13 @@ foreach(sample basic-alloc leak growth custom-pool churn multithread thread-chur
   add_executable(${sample} ${sample}/main.cpp)
 endforeach()
 
+# The leak sample as it ships in the release zip (demo\leak-demo.exe, used by the quick start):
+# static CRT, so it starts on a PC without the Visual C++ Redistributable, and it writes no
+# expected.json unless asked to.
+add_executable(leak-demo leak/main.cpp)
+target_compile_definitions(leak-demo PRIVATE HS_DEMO)
+set_property(TARGET leak-demo PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+
 # A DLL whose static destructor frees a block during process shutdown.
 add_library(dll-statics-lib SHARED dll-statics/lib.cpp)
 set_target_properties(dll-statics-lib PROPERTIES OUTPUT_NAME dll_statics_lib)

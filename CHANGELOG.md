@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.0-beta.1
+
+- The zip now includes a demo program, `demo\leak-demo.exe` with its `.pdb`, that leaks memory at
+  two known places. The [quick start](docs/quick-start.md) uses it, so the first report no longer
+  needs the samples built from source. It uses the static C runtime, so it runs without the Visual
+  C++ Redistributable.
+- No changes to `heapscope.exe` or `heapscope_capture.dll`.
+
 ## 0.1.0-beta
 
 First public beta. The binaries are not code-signed yet; see

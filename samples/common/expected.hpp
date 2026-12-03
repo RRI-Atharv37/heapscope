@@ -29,10 +29,14 @@ public:
     }
 
     // Path: "--expected <file>" argument, else env HEAPSCOPE_EXPECTED, else "expected.json".
+    // HS_DEMO builds (shipped in the release zip) write nothing unless a path is given.
     void write(int argc, char** argv) const {
         const char* path = std::getenv("HEAPSCOPE_EXPECTED");
         for (int i = 1; i + 1 < argc; ++i)
             if (std::strcmp(argv[i], "--expected") == 0) path = argv[i + 1];
+#if defined(HS_DEMO)
+        if (!path) return;
+#endif
         if (!path) path = "expected.json";
         std::FILE* f = std::fopen(path, "w");
         if (!f) { std::perror("expected.json"); return; }

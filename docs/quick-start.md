@@ -22,19 +22,24 @@ cmake --build build/samples --config RelWithDebInfo
 ```
 
 The tool is then `target\x86_64-pc-windows-msvc\release\heapscope.exe` (the build targets the 64-bit
-MSVC triple explicitly). The examples below use the sample `leak.exe`.
+MSVC triple explicitly), and the demo program below is
+`build\samples\RelWithDebInfo\leak-demo.exe`.
 
 ## 2. Record a run
 
+The zip comes with a small demo program, `demo\leak-demo.exe` (with its `.pdb`), that leaks
+memory on purpose. Open a terminal in the folder you unpacked and run:
+
 ```bash
-heapscope run -o leak.hstrace -- build\samples\RelWithDebInfo\leak.exe
+heapscope run -o leak.hstrace -- demo\leak-demo.exe
 ```
 
 Everything after `--` is your program and its arguments. The trace is written to `leak.hstrace`.
-`leak.exe` deliberately leaks 100 blocks of 1 KiB (`operator new`) and 10 blocks of 64 KiB
+`leak-demo.exe` deliberately leaks 100 blocks of 1 KiB (`operator new`) and 10 blocks of 64 KiB
 (`malloc`), so the analysis below should list those two call paths (`leak_site_a`, `leak_site_b`)
 as leak candidates, about 740 KiB in total, plus a little loader and runtime noise. If it does,
-everything works.
+everything works. Then try it on your own program the same way:
+`heapscope run -o app.hstrace -- path\to\app.exe --its --arguments`.
 
 Build your own program with debug info (a `.pdb` next to the exe, or on `_NT_SYMBOL_PATH`) or the
 report shows `module+0xoffset` instead of function names and lines.
