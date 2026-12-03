@@ -32,6 +32,10 @@ jobs:
           npm ci --ignore-scripts
           npm run build
           git diff --exit-code -- ../crates/heapscope-report/assets/report-template.html
+      - name: Build the sample programs (the zip ships demo\leak-demo.exe)
+        run: |
+          cmake -S samples -B build/samples
+          cmake --build build/samples --config RelWithDebInfo
       - name: Package
         shell: pwsh
         run: |
